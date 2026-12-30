@@ -88,7 +88,7 @@ foreach ($name in 'UserInput', 'UserButton', 'DeviceInput', 'DeviceButton',
 }
 
 $brush = New-Object Windows.Media.BrushConverter
-$styles = @{ Ready = @('#F1F5F9','#475569','READY'); Success = @('#DCFCE7','#166534','FOUND'); Warning = @('#FEF3C7','#92400E','REVIEW'); Error = @('#FEE2E2','#991B1B','ERROR') }
+$styles = @{ Ready = @('#F1F5F9','#475569','READY'); Processing = @('#DBEAFE','#1D4ED8','SEARCHING'); Success = @('#DCFCE7','#166534','FOUND'); Warning = @('#FEF3C7','#92400E','REVIEW'); Error = @('#FEE2E2','#991B1B','ERROR') }
 function Set-Result($State, $Title, $Text) {
     $style = $styles[$State]
     $StatusBadge.Background = $brush.ConvertFromString($style[0])
@@ -99,60 +99,118 @@ function Set-Result($State, $Title, $Text) {
     $CopyButton.IsEnabled = $State -eq 'Success'
 }
 
-function Get-OuInfo($dn) {
-    $ous = @([regex]::Matches($dn, '(?:^|[,+])([^=,+]+)=((?:\\.|[^,+\\])*)') | Where-Object { $_.Groups[1].Value -ieq 'OU' } | ForEach-Object {
-        [regex]::Replace($_.Groups[2].Value, '(?:\\[0-9a-fA-F]{2})+|\\(.)', {
-            param($m)
-            if ($m.Groups[1].Success) { return $m.Groups[1].Value }
-            [Text.Encoding]::UTF8.GetString([byte[]]@([regex]::Matches($m.Value, '[0-9a-fA-F]{2}') | ForEach-Object { [Convert]::ToByte($_.Value, 16) }))
-        })
-    })
-    if (-not $ous) { return @('Not available', 'Not available') }
-    $path = @($ous); [array]::Reverse($path); @($ous[-1], ($path -join ' > '))
+function ConvertTo-LdapFilter([string]$Text) {
+    $Text.Replace('\', '\5c').Replace('*', '\2a').Replace('(', '\28').Replace(')', '\29').Replace("`0", '\00')
 }
+
+$worker = {
+    param($Kind, $Query)
+    $ErrorActionPreference = 'Stop'
+    Import-Module "$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules\ActiveDirectory\ActiveDirectory.psd1" -ErrorAction Stop
+    function Get-OuInfo($dn) {
+        $ous = @([regex]::Matches($dn, '(?:^|[,+])([^=,+]+)=((?:\\.|[^,+\\])*)') | Where-Object { $_.Groups[1].Value -ieq 'OU' } | ForEach-Object {
+            [regex]::Replace($_.Groups[2].Value, '(?:\\[0-9a-fA-F]{2})+|\\(.)', {
+                param($m)
+                if ($m.Groups[1].Success) { return $m.Groups[1].Value }
+                [Text.Encoding]::UTF8.GetString([byte[]]@([regex]::Matches($m.Value, '[0-9a-fA-F]{2}') | ForEach-Object { [Convert]::ToByte($_.Value, 16) }))
+            })
+        })
+        if (-not $ous) { return @('Not available', 'Not available') }
+        $path = @($ous); [array]::Reverse($path); @($ous[-1], ($path -join ' > '))
+    }
+    function ConvertTo-LdapFilter([string]$Text) {
+        $Text.Replace('\', '\5c').Replace('*', '\2a').Replace('(', '\28').Replace(')', '\29').Replace("`0", '\00')
+    }
+    switch ($Kind) {
+        'User' {
+            try {
+                $escaped = ConvertTo-LdapFilter $Query
+                $users = @(Get-ADUser -LDAPFilter "(|(sAMAccountName=$escaped)(mail=$escaped)(userPrincipalName=$escaped))" -Properties Department,mail -ResultSetSize 2 -ErrorAction Stop)
+                if ($users.Count -ne 1) { return [pscustomobject]@{ State = 'Warning'; Title = 'User not found'; Text = 'No unique user matched that user or email address.' } }
+                $user = $users[0]
+                $department = if ($user.Department) { $user.Department } else { 'Not available' }
+                $email = if ($user.mail) { $user.mail } else { 'Not available' }
+                $ou = Get-OuInfo $user.DistinguishedName
+                $text = "user             : $($user.SamAccountName)`r`nDepartment          : $department`r`nEmail               : $email"
+                if ($ou[1] -ne 'Not available') { $text += "`r`nOU Path             : $($ou[1])" }
+                return [pscustomobject]@{ State = 'Success'; Title = 'User found'; Text = $text }
+            } catch {
+                return [pscustomobject]@{ State = 'Error'; Title = 'User lookup failed'; Text = 'Active Directory could not complete the lookup.' }
+            }
+        }
+        'Device' {
+            try {
+                $computer = Get-ADComputer -Identity $Query -ErrorAction Stop
+                $ou = Get-OuInfo $computer.DistinguishedName
+                $text = "Computer Name       : $($computer.Name)`r`nPossible Department : $($ou[0])`r`nOU Path             : $($ou[1])`r`nDistinguished Name  : $($computer.DistinguishedName)"
+                return [pscustomobject]@{ State = 'Success'; Title = 'Computer found'; Text = $text }
+            } catch [Microsoft.ActiveDirectory.Management.ADIdentityNotFoundException] {
+                return [pscustomobject]@{ State = 'Warning'; Title = 'Computer not found'; Text = 'No Active Directory computer matched that exact name.' }
+            } catch {
+                return [pscustomobject]@{ State = 'Error'; Title = 'Computer lookup failed'; Text = 'Active Directory could not complete the lookup.' }
+            }
+        }
+        'Group' {
+            try {
+                $group = Get-ADGroup -Identity $Query -Properties DistinguishedName -ErrorAction Stop
+                return [pscustomobject]@{ State = 'Success'; Title = 'AD Group found'; Text = $group.DistinguishedName }
+            } catch [Microsoft.ActiveDirectory.Management.ADIdentityNotFoundException] {
+                return [pscustomobject]@{ State = 'Warning'; Title = 'AD Group not found'; Text = 'No Active Directory group matched that identity.' }
+            } catch {
+                return [pscustomobject]@{ State = 'Error'; Title = 'AD Group lookup failed'; Text = 'Active Directory could not complete the lookup.' }
+            }
+        }
+    }
+}
+
+$timer = [Windows.Threading.DispatcherTimer]::new()
+$timer.Interval = [TimeSpan]::FromMilliseconds(120)
+$script:job = $null; $script:pendingJob = $null
+function Set-ControlsEnabled([bool]$Enabled) {
+    foreach ($button in @($UserButton, $DeviceButton, $GroupButton, $ClearButton)) { $button.IsEnabled = $Enabled }
+}
+function Start-Lookup([string]$Kind, [string]$Query) {
+    if ($script:job) { return }
+    Set-ControlsEnabled $false
+    Set-Result Processing 'Searching Active Directory' 'Running read-only query...'
+    try {
+        $script:job = [PowerShell]::Create()
+        $null = $script:job.AddScript($worker.ToString()).AddArgument($Kind).AddArgument($Query)
+        $script:pendingJob = $script:job.BeginInvoke()
+        $timer.Start()
+    } catch {
+        if ($script:job) { $script:job.Dispose(); $script:job = $null }
+        Set-Result Error 'Lookup failed' 'Could not start the background Active Directory query.'
+        Set-ControlsEnabled $true
+    }
+}
+$timer.Add_Tick({
+    if (-not $script:pendingJob.IsCompleted) { return }
+    $timer.Stop()
+    try {
+        $out = @($script:job.EndInvoke($script:pendingJob)) | Select-Object -Last 1
+        if ($out) { Set-Result $out.State $out.Title $out.Text }
+        else { Set-Result Error 'Lookup failed' 'Active Directory did not return a result.' }
+    } catch { Set-Result Error 'Lookup failed' 'Active Directory could not complete the lookup.' }
+    finally { $script:job.Dispose(); $script:job = $null; $script:pendingJob = $null; Set-ControlsEnabled $true }
+})
 
 $UserButton.Add_Click({
     $value = $UserInput.Text.Trim()
     if (-not $value) { Set-Result Warning 'Input required' 'Enter a user or email address.'; return }
-
-    try {
-        $users = @(Get-ADUser -Filter { SamAccountName -eq $value -or mail -eq $value -or UserPrincipalName -eq $value } -Properties Department,mail -ResultSetSize 2 -ErrorAction Stop)
-        if ($users.Count -ne 1) { Set-Result Warning 'User not found' 'No unique user matched that user or email address.'; return }
-
-        $user = $users[0]
-        $department = if ($user.Department) { $user.Department } else { 'Not available' }
-        $email = if ($user.mail) { $user.mail } else { 'Not available' }
-        $ou = Get-OuInfo $user.DistinguishedName
-        $text = "user             : $($user.SamAccountName)`r`nDepartment          : $department`r`nEmail               : $email"
-        if ($ou[1] -ne 'Not available') { $text += "`r`nOU Path             : $($ou[1])" }
-        
-        Set-Result Success 'User found' $text
-    }
-    catch { Set-Result Error 'User lookup failed' 'Active Directory could not complete the lookup.' }
+    Start-Lookup 'User' $value
 })
 
 $DeviceButton.Add_Click({
     $name = $DeviceInput.Text.Trim()
     if (-not $name) { Set-Result Warning 'Input required' 'Enter a computer name.'; return }
-
-    try {
-        $computer = Get-ADComputer -Identity $name -ErrorAction Stop
-        $ou = Get-OuInfo $computer.DistinguishedName
-        $text = "Computer Name       : $($computer.Name)`r`nPossible Department : $($ou[0])`r`nOU Path             : $($ou[1])`r`nDistinguished Name  : $($computer.DistinguishedName)"
-        Set-Result Success 'Computer found' $text
-    }
-    catch { Set-Result Error 'Computer lookup failed' 'Active Directory could not complete the lookup; the computer may not exist or the query may have failed.' }
+    Start-Lookup 'Device' $name
 })
 
 $GroupButton.Add_Click({
     $name = $GroupInput.Text.Trim()
     if (-not $name) { Set-Result Warning 'Input required' 'Enter an AD group identity.'; return }
-
-    try {
-        $group = Get-ADGroup -Identity $name -Properties DistinguishedName -ErrorAction Stop
-        Set-Result Success 'AD Group found' $group.DistinguishedName
-    }
-    catch { Set-Result Error 'AD Group lookup failed' 'Active Directory could not complete the lookup; the group may not exist or the query may have failed.' }
+    Start-Lookup 'Group' $name
 })
 
 $CopyButton.Add_Click({ [Windows.Clipboard]::SetText($ResultText.Text) })
@@ -162,5 +220,9 @@ $ClearButton.Add_Click({
     Set-Result Ready 'Ready for a lookup' 'Go Hunt.'
 })
 
+$window.Add_Closing({
+    $timer.Stop()
+    if ($script:job) { try { $script:job.Stop() } catch {}; $script:job.Dispose(); $script:job = $null }
+})
 $window.Add_ContentRendered({ $UserInput.Focus() | Out-Null })
 [void]$window.ShowDialog()
