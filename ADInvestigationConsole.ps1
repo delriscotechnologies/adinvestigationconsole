@@ -121,6 +121,12 @@ $worker = {
     function ConvertTo-LdapFilter([string]$Text) {
         $Text.Replace('\', '\5c').Replace('*', '\2a').Replace('(', '\28').Replace(')', '\29').Replace("`0", '\00')
     }
+    function Format-AdError($ErrorRecord) {
+        $ex = $ErrorRecord.Exception
+        if ($ex -is [Microsoft.ActiveDirectory.Management.ADServerDownException]) { return 'Domain controller unreachable.' }
+        if ($ex -is [System.UnauthorizedAccessException]) { return 'Access denied by Active Directory.' }
+        return 'Active Directory could not complete the lookup.'
+    }
     switch ($Kind) {
         'User' {
             try {
@@ -135,19 +141,25 @@ $worker = {
                 if ($ou[1] -ne 'Not available') { $text += "`r`nOU Path             : $($ou[1])" }
                 return [pscustomobject]@{ State = 'Success'; Title = 'User found'; Text = $text }
             } catch {
-                return [pscustomobject]@{ State = 'Error'; Title = 'User lookup failed'; Text = 'Active Directory could not complete the lookup.' }
+                return [pscustomobject]@{ State = 'Error'; Title = 'User lookup failed'; Text = (Format-AdError $_) }
             }
         }
         'Device' {
             try {
-                $computer = Get-ADComputer -Identity $Query -ErrorAction Stop
+                $clean = $Query.Trim()
+                $short = ($clean -split '\.')[0].TrimEnd('$')
+                $escClean = ConvertTo-LdapFilter $clean
+                $escShort = ConvertTo-LdapFilter $short
+                $filter = if ($clean.Contains('.')) { "(|(dNSHostName=$escClean)(name=$escShort)(sAMAccountName=$escShort`$))" } else { "(|(name=$escShort)(sAMAccountName=$escShort`$))" }
+                $computers = @(Get-ADComputer -LDAPFilter $filter -ResultSetSize 2 -ErrorAction Stop)
+                if ($computers.Count -eq 0) { return [pscustomobject]@{ State = 'Warning'; Title = 'Computer not found'; Text = 'No Active Directory computer matched that name.' } }
+                if ($computers.Count -gt 1) { return [pscustomobject]@{ State = 'Warning'; Title = 'Multiple computers matched'; Text = 'Enter the exact computer name or FQDN.' } }
+                $computer = $computers[0]
                 $ou = Get-OuInfo $computer.DistinguishedName
                 $text = "Computer Name       : $($computer.Name)`r`nPossible Department : $($ou[0])`r`nOU Path             : $($ou[1])`r`nDistinguished Name  : $($computer.DistinguishedName)"
                 return [pscustomobject]@{ State = 'Success'; Title = 'Computer found'; Text = $text }
-            } catch [Microsoft.ActiveDirectory.Management.ADIdentityNotFoundException] {
-                return [pscustomobject]@{ State = 'Warning'; Title = 'Computer not found'; Text = 'No Active Directory computer matched that exact name.' }
             } catch {
-                return [pscustomobject]@{ State = 'Error'; Title = 'Computer lookup failed'; Text = 'Active Directory could not complete the lookup.' }
+                return [pscustomobject]@{ State = 'Error'; Title = 'Computer lookup failed'; Text = (Format-AdError $_) }
             }
         }
         'Group' {
@@ -157,7 +169,7 @@ $worker = {
             } catch [Microsoft.ActiveDirectory.Management.ADIdentityNotFoundException] {
                 return [pscustomobject]@{ State = 'Warning'; Title = 'AD Group not found'; Text = 'No Active Directory group matched that identity.' }
             } catch {
-                return [pscustomobject]@{ State = 'Error'; Title = 'AD Group lookup failed'; Text = 'Active Directory could not complete the lookup.' }
+                return [pscustomobject]@{ State = 'Error'; Title = 'AD Group lookup failed'; Text = (Format-AdError $_) }
             }
         }
     }
@@ -213,7 +225,10 @@ $GroupButton.Add_Click({
     Start-Lookup 'Group' $name
 })
 
-$CopyButton.Add_Click({ [Windows.Clipboard]::SetText($ResultText.Text) })
+$CopyButton.Add_Click({
+    try { [Windows.Clipboard]::SetText($ResultText.Text) }
+    catch { Set-Result Warning 'Clipboard busy' 'Could not copy to the Windows clipboard. Try again.' }
+})
 
 $ClearButton.Add_Click({
     $UserInput.Clear(); $DeviceInput.Clear(); $GroupInput.Clear()
